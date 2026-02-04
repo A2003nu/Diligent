@@ -4,15 +4,43 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 import requests
 import numpy as np
-import faiss
+from pinecone import Pinecone, ServerlessSpec
 from sentence_transformers import SentenceTransformer
 import os
+from dotenv import load_dotenv
+
+# Load environment variables
+load_dotenv()
 
 # Initialize FastAPI app
 app = FastAPI(title="AI Personal Assistant", description="RAG-based chatbot with Ollama LLM")
 
 # Initialize sentence transformer model for embeddings
 model = SentenceTransformer('all-MiniLM-L6-v2')
+
+# Initialize Pinecone
+pinecone_api_key = os.getenv("PINECONE_API_KEY")
+if not pinecone_api_key:
+    raise ValueError("PINECONE_API_KEY environment variable not set. Please create a .env file with your Pinecone API key.")
+
+pc = Pinecone(api_key=pinecone_api_key)
+
+# Pinecone index configuration
+INDEX_NAME = "ai-assistant-kb"
+DIMENSION = 384  # all-MiniLM-L6-v2 embedding dimension
+
+# Create Pinecone index if it doesn't exist
+if INDEX_NAME not in pc.list_indexes().names():
+    print(f"Creating Pinecone index: {INDEX_NAME}")
+    pc.create_index(
+        name=INDEX_NAME,
+        dimension=DIMENSION,
+        metric="cosine",
+        spec=ServerlessSpec(cloud="aws", region="us-east-1")
+    )
+
+# Connect to the index
+index = pc.Index(INDEX_NAME)
 
 # Sample knowledge base (company-related documents)
 knowledge_base = [
@@ -23,14 +51,31 @@ knowledge_base = [
     "We follow agile development methodology with two-week sprints."
 ]
 
-# Create embeddings for the knowledge base
-print("Generating embeddings for knowledge base...")
-doc_embeddings = model.encode(knowledge_base)
+# Initialize Pinecone with knowledge base
+def initialize_pinecone_data():
+    """Initialize Pinecone with the knowledge base embeddings"""
+    print("Generating embeddings for knowledge base...")
+    doc_embeddings = model.encode(knowledge_base)
+    
+    # Clear existing data in index
+    index.delete(delete_all=True)
+    
+    # Prepare vectors for upsert
+    vectors = []
+    for i, (doc, embedding) in enumerate(zip(knowledge_base, doc_embeddings)):
+        vectors.append({
+            "id": f"doc_{i}",
+            "values": embedding.tolist(),
+            "metadata": {"text": doc}
+        })
+    
+    # Upsert vectors to Pinecone
+    print("Upserting vectors to Pinecone...")
+    index.upsert(vectors=vectors)
+    print(f"Successfully upserted {len(vectors)} documents to Pinecone")
 
-# Create FAISS index for similarity search
-embedding_dim = doc_embeddings.shape[1]
-index = faiss.IndexFlatL2(embedding_dim)
-index.add(doc_embeddings.astype('float32'))
+# Initialize the data on startup
+initialize_pinecone_data()
 
 # Request model for chat endpoint
 class ChatRequest(BaseModel):
@@ -42,15 +87,21 @@ class ChatResponse(BaseModel):
     context: str
 
 def retrieve_relevant_document(query: str) -> str:
-    """Retrieve the most relevant document from the knowledge base"""
-    query_embedding = model.encode([query])
-    query_embedding = query_embedding.astype('float32')
+    """Retrieve the most relevant document from Pinecone"""
+    query_embedding = model.encode([query]).tolist()
     
-    # Search for the most similar document
-    distances, indices = index.search(query_embedding, k=1)
-    most_relevant_doc = knowledge_base[indices[0][0]]
+    # Search for the most similar document in Pinecone
+    results = index.query(
+        vector=query_embedding,
+        top_k=1,
+        include_metadata=True
+    )
     
-    return most_relevant_doc
+    if results['matches'] and results['matches'][0]['metadata']:
+        most_relevant_doc = results['matches'][0]['metadata']['text']
+        return most_relevant_doc
+    else:
+        return "No relevant information found in the knowledge base."
 
 def call_ollama_llm(prompt: str) -> str:
     """Call Ollama API to generate response"""
@@ -107,7 +158,10 @@ async def health_check():
 
 if __name__ == "__main__":
     import uvicorn
-    print("Starting AI Personal Assistant...")
-    print("Make sure Ollama is running with: ollama serve")
-    print("And llama3 model is installed with: ollama pull llama3")
+    print("Starting AI Personal Assistant with Pinecone...")
+    print("Make sure:")
+    print("1. Ollama is running with: ollama serve")
+    print("2. llama3 model is installed with: ollama pull llama3")
+    print("3. PINECONE_API_KEY is set in .env file")
+    print("4. You have a Pinecone account with serverless index capability")
     uvicorn.run(app, host="0.0.0.0", port=8000)
